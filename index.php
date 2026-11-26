@@ -3,7 +3,7 @@
 //  CONFIG
 // ════════════════════════════════════════════════════════════════
 
-// Local, session-bound arithmetic CAPTCHA; no external services or secrets.
+// Local, session-bound proof of work; no external services.
 ini_set('display_errors', '0');
 ini_set('session.use_strict_mode', '1');
 ini_set('session.cookie_httponly', '1');
@@ -15,64 +15,19 @@ header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: no-referrer');
 header('X-Frame-Options: DENY');
 header('Cache-Control: no-store');
-function newCaptcha(): array {
-    $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    $word = '';
-    for ($i = 0; $i < 6; $i++) $word .= $alphabet[random_int(0, strlen($alphabet) - 1)];
-    return ['word' => $word, 'expires' => time() + 300, 'attempts' => 0];
+// Session-bound, single-use proof of work.
+unset($_SESSION['captcha']);
+if (empty($_SESSION['pow_verified'])) unset($_SESSION['var']);
+function newPow(): array {
+    return ['token' => bin2hex(random_bytes(32)), 'bits' => 18, 'expires' => time() + 120];
 }
-if (!isset($_SESSION['captcha']) || !is_array($_SESSION['captcha']) || !isset($_SESSION['captcha']['word']) || time() > ($_SESSION['captcha']['expires'] ?? 0)) {
-    $_SESSION['captcha'] = newCaptcha();
-}
-
-// Serve a first-party CAPTCHA image. Requires the PHP GD extension.
-if (isset($_GET['captcha_image'])) {
-    header('Content-Type: image/png');
-    header('Cache-Control: no-store, no-cache, must-revalidate');
-    header('X-Content-Type-Options: nosniff');
-    if (!extension_loaded('gd') || empty($_SESSION['captcha']['word'])) {
-        http_response_code(503);
-        exit();
-    }
-    $w = 250; $h = 85;
-    $im = imagecreatetruecolor($w, $h);
-    $bg = imagecolorallocate($im, 13, 19, 28);
-    $ink = imagecolorallocate($im, 109, 235, 225);
-    $muted = imagecolorallocate($im, 39, 72, 83);
-    imagefilledrectangle($im, 0, 0, $w, $h, $bg);
-    for ($i = 0; $i < 12; $i++) {
-        imageline($im, random_int(0,$w),random_int(0,$h),random_int(0,$w),random_int(0,$h),$muted);
-    }
-    // Draw characters separately with random positions and rotation.
-    // Prefer a locally installed TrueType font; never load remote assets.
-    $fonts = ['/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf',
-              '/usr/share/fonts/truetype/liberation2/LiberationMono-Bold.ttf',
-              '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'];
-    $font = null;
-    foreach ($fonts as $candidate) if (is_readable($candidate)) { $font = $candidate; break; }
-    $word = $_SESSION['captcha']['word'];
-    for ($i = 0; $i < strlen($word); $i++) {
-        $x = 16 + $i * 37 + random_int(-3,3);
-        $y = 56 + random_int(-9,9);
-        if ($font && function_exists('imagettftext')) {
-            imagettftext($im, random_int(24,30), random_int(-22,22), $x, $y, $ink, $font, $word[$i]);
-        } else {
-            imagestring($im, 5, $x, $y - 22, $word[$i], $ink);
-        }
-    }
-    for ($i = 0; $i < 160; $i++) imagesetpixel($im,random_int(0,$w-1),random_int(0,$h-1),$muted);
-    // Subtle wave distortion across columns.
-    $out = imagecreatetruecolor($w, $h);
-    imagefilledrectangle($out, 0, 0, $w, $h, $bg);
-    $phase = random_int(0,628)/100;
-    for ($x = 0; $x < $w; $x++) {
-        $shift = (int)round(3 * sin($x / 17 + $phase));
-        imagecopy($out, $im, $x, $shift, $x, 0, 1, $h);
-    }
-    imagepng($out);
-    imagedestroy($out);
-    imagedestroy($im);
-    exit();
+function validPow(string $token, string $nonce, int $bits): bool {
+    if ($bits < 16 || $bits > 22 || !preg_match('/^[0-9]{1,10}$/D', $nonce)) return false;
+    $digest = hash('sha256', $token . ':' . $nonce, true);
+    $whole = intdiv($bits, 8);
+    for ($i = 0; $i < $whole; $i++) if (ord($digest[$i]) !== 0) return false;
+    $rest = $bits % 8;
+    return $rest === 0 || (ord($digest[$whole]) >> (8 - $rest)) === 0;
 }
 
 // CSRF token generation
@@ -94,7 +49,7 @@ if (!empty($_SESSION['var']) && isset($_POST['command'])) {
     header('Content-Type: text/html; charset=UTF-8');
 
     // CSRF check
-    if (!isset($_POST['csrf_token']) || !hash_equals($_SESSION['csrf_token'], $_POST['csrf_token'])) {
+    if (!isset($_POST['csrf_token']) || !is_string($_POST['csrf_token']) || !hash_equals($_SESSION['csrf_token'], $_POST['csrf_token'])) {
         http_response_code(403);
         echo '<span style="color:#ff6b6b">CSRF validation failed.</span>';
         exit();
@@ -210,32 +165,42 @@ if (!empty($_SESSION['var']) && isset($_POST['command'])) {
     exit();
 }
 
-// Verify CAPTCHA before rendering HTML so redirects and headers are reliable.
-$captchaError = '';
-if (empty($_SESSION['var']) && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ok'])) {
-    $c = $_SESSION['captcha'];
-    $token = $_POST['csrf_token'] ?? '';
-    $answer = $_POST['captcha_answer'] ?? '';
-    if (!is_string($token) || !hash_equals($_SESSION['csrf_token'], $token)) {
+// Verify proof under the PHP session lock; consume before checking.
+if (empty($_SESSION['var'])) {
+    if (isset($_POST['command'])) {
         http_response_code(403);
-        $captchaError = 'Invalid request.';
-    } else {
-        $valid = is_string($answer) && strlen($answer) === 6 && $c['attempts'] < 5
-            && time() <= $c['expires'] && hash_equals($c['word'], strtoupper($answer));
-        $_SESSION['captcha']['attempts']++;
-        if ($valid) {
-            session_regenerate_id(true);
+        exit('Browser verification required. Reload the page.');
+    }
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $token = $_POST['csrf_token'] ?? '';
+        $nonce = $_POST['pow_nonce'] ?? '';
+        $challenge = $_POST['pow_token'] ?? '';
+        $c = $_SESSION['pow'] ?? null;
+        if (!is_string($token) || !hash_equals($_SESSION['csrf_token'], $token)) {
+            http_response_code(403);
+            exit('Invalid request. Reload the page.');
+        }
+        unset($_SESSION['pow']);
+        if (is_array($c) && is_string($challenge) && is_string($nonce)
+            && time() <= $c['expires'] && hash_equals($c['token'], $challenge)
+            && validPow($c['token'], $nonce, $c['bits'])) {
+            if (!session_regenerate_id(true)) {
+                http_response_code(503);
+                exit('Session unavailable. Reload the page.');
+            }
+            $_SESSION['pow_verified'] = true;
             $_SESSION['var'] = '1';
-            unset($_SESSION['captcha']);
+            $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
             header('Location: ./', true, 303);
             exit();
         }
-        $captchaError = 'Incorrect characters. Try again.';
-        // New challenge on every failure prevents unlimited guesses of one image.
-        $_SESSION['captcha'] = newCaptcha();
+        header('Location: ./?pow_retry=1', true, 303);
+        exit();
+    }
+    if (!isset($_SESSION['pow']) || time() >= $_SESSION['pow']['expires']) {
+        $_SESSION['pow'] = newPow();
     }
 }
-
 // Helper to get safe display name
 function getDisplayName(): string {
     if (!empty($_SESSION['name'])) {
@@ -283,7 +248,15 @@ button,input{font:inherit}button{cursor:pointer}button:focus-visible,input:focus
 #terminal-footer{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 17px;border-top:1px solid var(--border);font-size:11px;color:var(--muted);background:var(--footer-bg)}
 .kbd{display:inline-block;border:1px solid #405166;border-radius:4px;padding:0 5px;color:#c6d5e3}
 .btn{background:#172b39;color:var(--fg);border:1px solid #385263;border-radius:7px;padding:9px 16px;cursor:pointer}.btn:hover{background:#203a49}
-#captcha-gate{box-shadow:0 22px 65px #0008}
+#pow-gate{width:min(100%,420px);margin:12vh auto;padding:28px;border:1px solid var(--terminal-outline);border-radius:16px;background:var(--terminal-bg);box-shadow:0 22px 65px #0008;text-align:center}
+#pow-gate h1{font-size:19px;margin:12px 0 4px}#pow-gate p{color:var(--muted);font-size:12px}
+.pow-icon{display:grid;place-items:center;width:60px;height:60px;margin:auto;border:1px solid var(--brand-border);border-radius:14px;background:var(--brand-bg);color:var(--acc)}
+.pow-log{padding:14px;margin:20px 0 14px;text-align:left;background:var(--bg);border:1px solid var(--border);border-radius:8px;font-size:12px;overflow-wrap:anywhere}
+#pow-progress{height:4px;background:var(--border);border-radius:4px;overflow:hidden}
+#pow-progress span{display:block;width:35%;height:100%;background:var(--acc);animation:pow-scan 1.4s ease-in-out infinite}
+@keyframes pow-scan{from{transform:translateX(-100%)}to{transform:translateX(390%)}}
+@media(prefers-reduced-motion:reduce){#pow-progress span{animation:none;width:100%}}
+#pow-retry[hidden],#pow-progress[hidden]{display:none}
 /* Theme palettes use variables consumed by every surface, not just text. */
 body{--page-glow:#12304566;--page-glow2:#102a3360;--terminal-bg:#0c1420;--header-bg:#172638;--input-bg:#132030;--footer-bg:#0e1926;--button-bg:#142132;--button-hover:#1b3043;--button-text:#d9e5f1;--terminal-outline:#304356;--output-bg:transparent;--result-fg:#b7c8d7;--command-fg:#f4f8ff;--line:#203044;--brand-bg:#123038;--brand-border:#28776f}
 body.theme-A{--bg:#061009;--surface2:#09160d;--fg:#a5f5b0;--muted:#72ac7d;--acc:#74f87a;--ok:#75e78c;--border:#285638;--page-glow:#164b2366;--page-glow2:#092d1160;--terminal-bg:#09160d;--header-bg:#102518;--input-bg:#102518;--footer-bg:#0b1c11;--button-bg:#14321e;--button-hover:#1c4329;--button-text:#c2f6c9;--terminal-outline:#346a42;--result-fg:#a8d9b0;--command-fg:#e4ffe8;--line:#23472b;--brand-bg:#12341d;--brand-border:#2c7842}
@@ -585,19 +558,59 @@ body.bg-static .wave-layer{animation:none!important}
     </svg>
 
 <?php if (empty($_SESSION['var'])): ?>
-    <div id="captcha-gate" style="max-width:350px;margin:12vh auto;padding:26px;border:1px solid #2e454c;border-radius:12px;background:#101820;text-align:center">
-        <div style="font-size:19px;margin-bottom:12px;color:#6cf7fc">Human verification</div>
-        <p style="font-size:13px;margin-bottom:18px;color:#a4b2b6">Type the characters shown in the image.</p>
-        <form method="post" autocomplete="off">
+    <section id="pow-gate" aria-labelledby="pow-title">
+        <div class="pow-icon" aria-hidden="true"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/><path d="m9 12 2 2 4-4"/></svg></div>
+        <h1 id="pow-title">Security verification</h1>
+        <p>Verifying your browser using Proof of Work.</p>
+        <div class="pow-log" role="status" aria-live="polite">
+            <div class="success-text">[ OK ] Challenge received</div>
+            <div id="pow-status">[ .. ] Initializing worker...</div>
+        </div>
+        <div id="pow-progress" aria-hidden="true"><span></span></div>
+        <p class="pow-note">SHA-256 · No external services</p>
+        <form id="pow-form" method="post" autocomplete="off">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8') ?>">
-            <img src="?captcha_image=1" alt="CAPTCHA challenge" width="250" height="85" style="display:block;margin:0 auto 14px;border:1px solid #35535d;border-radius:8px;max-width:100%">
-            <input id="captcha-answer" name="captcha_answer" type="text" maxlength="6" minlength="6" pattern="[A-Za-z0-9]{6}" required autocomplete="off" spellcheck="false" autocapitalize="characters" placeholder="Enter the 6 characters" class="btn" style="width:100%;margin-bottom:12px;text-align:center;letter-spacing:3px;text-transform:uppercase" autofocus>
-            <button type="submit" name="ok" value="1" class="btn" style="width:100%">Continue</button>
+            <input type="hidden" name="pow_token" value="<?= htmlspecialchars($_SESSION['pow']['token'], ENT_QUOTES, 'UTF-8') ?>">
+            <input type="hidden" name="pow_nonce" id="pow-nonce">
         </form>
-        <?php if (!empty($captchaError)): ?>
-            <p class="error-text" style="margin-top:12px"><?= htmlspecialchars($captchaError, ENT_QUOTES, 'UTF-8') ?></p>
-        <?php endif; ?>
-    </div>
+        <button id="pow-retry" class="ui-button" type="button" hidden>Retry verification</button>
+        <noscript>JavaScript is required for browser verification.</noscript>
+    </section>
+    <script>
+    (() => {
+        const status = document.getElementById('pow-status');
+        const form = document.getElementById('pow-form');
+        const retry = document.getElementById('pow-retry');
+        const progress = document.getElementById('pow-progress');
+        let worker, timer, finished = false;
+        function stop() { if (worker) worker.terminate(); clearTimeout(timer); }
+        function fail(message) {
+            if (finished) return;
+            finished = true; stop();
+            status.textContent = '[ !! ] ' + message;
+            progress.hidden = true; retry.hidden = false;
+        }
+        retry.addEventListener('click', () => location.replace(location.pathname));
+        window.addEventListener('pagehide', stop);
+        try {
+            worker = new Worker('./pow-worker.js');
+            worker.onerror = () => fail('Worker failed. Please retry.');
+            worker.onmessage = ({data}) => {
+                if (finished) return;
+                if (data.error) { fail(data.error); return; }
+                if (typeof data.nonce === 'string' && /^[0-9]{1,10}$/.test(data.nonce)) {
+                    finished = true; stop();
+                    status.textContent = '[ OK ] Proof found. Verifying...';
+                    document.getElementById('pow-nonce').value = data.nonce;
+                    form.submit();
+                }
+            };
+            timer = setTimeout(() => fail('Challenge expired. Please retry.'), <?= max(1, $_SESSION['pow']['expires'] - time()) * 1000 ?>);
+            status.textContent = '[ .. ] Computing SHA-256 proof...';
+            worker.postMessage({token:form.elements.pow_token.value,bits:<?= (int)$_SESSION['pow']['bits'] ?>});
+        } catch (_) { fail('Browser verification unavailable.'); }
+    })();
+    </script>
 
 <?php else: ?>
 
