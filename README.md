@@ -22,7 +22,7 @@ A browser-based network diagnostics console built with **PHP 7.4+**, HTML, CSS a
 ## Requirements
 
 - Apache or Nginx with **PHP 7.4+** and PHP sessions.
-- PHP **GD** extension for the built-in CAPTCHA image; PHP **mbstring** for command handling.
+- PHP **mbstring** for command handling. No GD extension is required.
 - Shell utilities used by the supported commands (install only what you need).
 - GNU `timeout` and `head` (usually provided by `coreutils`).
 - Outbound network/DNS access for external diagnostic tools.
@@ -31,7 +31,7 @@ Example Debian/Ubuntu packages:
 
 ```bash
 sudo apt update
-sudo apt install -y php-gd php-mbstring whois dnsutils iputils-ping traceroute nmap curl coreutils netcat-openbsd
+sudo apt install -y php-mbstring whois dnsutils iputils-ping traceroute nmap curl coreutils netcat-openbsd
 # Optional, depending on which commands you intend to use:
 sudo apt install -y httping geoip-bin ldnsutils
 ```
@@ -43,8 +43,8 @@ PHP package names may need a version suffix depending on your distribution and c
 1. Clone this repository into the web root of a PHP-enabled virtual host.
 2. Configure the web server to execute `index.php` through PHP-FPM or your PHP handler.
 3. Install the required PHP extensions and diagnostic binaries; make sure the web-server user can execute the permitted tools.
-4. Serve the application over HTTPS and open the site to complete the CAPTCHA.
-5. Review deployment-specific constants in `console.php`, especially `CONSOLE_URL` and `SITE_URL`, which are currently set to `https://example.com/`. The `exit` command redirects to `SITE_URL`.
+4. Serve the application over HTTPS and open the site to complete automatic browser proof-of-work verification.
+5. Review deployment-specific constants in `console.php`, especially `CONSOLE_URL` and `SITE_URL`, which are currently set to the live console and Google respectively. The browser exit destination is also configured in `index.php`.
 
 The UI and command handler are in `index.php` and `console.php`. The command handler is dispatched internally through `index.php`; do not expose it as an independently executable public endpoint.
 
@@ -120,7 +120,7 @@ Changes apply immediately and are saved locally in the browser. Use **Reset defa
 
 ## Security notes
 
-- A session-based CAPTCHA gates the UI; POST commands require a CSRF token.
+- A session-bound, single-use SHA-256 proof of work gates the UI (18 leading zero bits, 120-second challenge lifetime). A browser Web Worker solves the challenge over HTTPS; PHP verifies it and regenerates the session ID. POST commands require a CSRF token. Proof of work raises automation cost but does not establish that a visitor is human.
 - The backend applies per-session and IP-based rate limits and concurrency limits.
 - Network target validation restricts access to non-public/reserved addresses for applicable commands; command execution is bounded.
 - This is a **server-side network diagnostics service**, not a sandboxed Linux shell. Only expose it publicly after reviewing the commands, network egress policy, server permissions, logging and rate limits for your environment.
